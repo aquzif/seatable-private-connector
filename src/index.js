@@ -1,7 +1,9 @@
 import axios from 'axios';
 import cron from 'node-cron';
 import dotenv from 'dotenv';
-
+import fs from 'fs';
+import path from 'path';
+import { pipeline } from 'stream/promises';
 dotenv.config();
 
 const {
@@ -9,12 +11,14 @@ const {
   STPC_TOKEN,
   SEATABLE_BASE_URL,
   ACCOUNT_TOKEN,
+  API_TOKEN,
   WORKSPACE_ID,
   BASE_NAME,
   SEATABLE_TABLE_NAME,
   // domyślne ścieżki pod Gateway (SeaTable 5.3+)
   SEATABLE_API_ACCOUNT_PATH = '/api-gateway/api/v2.1/dtable/access-token/?exp=3d/',
   SEATABLE_API_ROWS_PATH_TEMPLATE = '/api-gateway/dtable-server/api/v2/dtables/{base_uuid}/rows/',
+  SEATABLE_UPLOAD_LINK_PATH_TEMPLATE = '/api/v2.1/dtable/app-upload-link/',
   CRON_EXPRESSION = '* * * * *',
   REQUEST_TIMEOUT_MS = '10000'
 } = process.env;
@@ -65,6 +69,7 @@ function fillBaseUuid(pathTemplate, baseUuid) {
   return (pathTemplate || '').replace('{base_uuid}', baseUuid);
 }
 
+
 async function fetchBaseAccessToken() {
   const url = `${SEATABLE_BASE_URL}api/v2.1/dtable/app-access-token/?exp=3d`;
 
@@ -84,6 +89,21 @@ async function fetchBaseAccessToken() {
 
   return { accessToken, baseUuid };
 }
+
+async function getUploadLink() {
+  const path = SEATABLE_UPLOAD_LINK_PATH_TEMPLATE;
+  const url = joinUrl(SEATABLE_BASE_URL, path);
+  
+  const response = await seatableClient.get(url, {
+    headers: {
+      Authorization: `Bearer ${API_TOKEN}`
+    }
+  });
+  console.log('Upload link: ', response.data);
+  return response.data;
+}
+
+
 
 async function getRowsEndpointWithToken() {
   const { accessToken, baseUuid } = await fetchBaseAccessToken();
@@ -112,7 +132,7 @@ async function fetchPendingRequests() {
   return response.data.filter((item) => item.status === 'ready');
 }
 
-async function insertIntoSeaTable(entry) {
+async function insertIntoSeaTable(entry, imageToInsert) {
   const { url, client } = await getRowsEndpointWithToken();
 
   const payload = {
@@ -121,13 +141,39 @@ async function insertIntoSeaTable(entry) {
       {
         "Cena w PLN": entry.kwota_brutto,
         "Informacje o fakturze": entry.ocr_result,
-        "Opis": entry.opis
+        "Opis": entry.opis,
+        "Dokument": imageToInsert
       }
     ]
   };
 
+  console.log('INSERT PAYLOAD: ', payload,imageToInsert);
+
   let res = await client.post(url, payload);
-  console.log(res.data);
+  console.log('INSERT RES: ',res.data);
+}
+
+async function downloadImage(imageUrl, tempFilePath) {
+  //download image to temp folder, use fetch
+  const response = await fetch(imageUrl);
+  const blob = await response.blob();
+  const arrayBuffer = await blob.arrayBuffer();
+  fs.writeFileSync(tempFilePath, Buffer.from(arrayBuffer));
+  console.log('Image saved to: ', tempFilePath);
+  return tempFilePath;
+}
+
+async function uploadImage(uploadLink, formData) {
+  //upload image to upload link
+  console.log('Uploading image to: ', uploadLink);
+  const response = await fetch(uploadLink + "?ret-json=1", {
+    method: "POST",
+    body: formData,
+  });
+  console.log('Image uploaded to: ', response.url);
+  let json  = await response.json();
+  console.log('Response: ', json);
+  return json;
 }
 
 async function markAsImported(requestId) {
@@ -153,9 +199,44 @@ async function processRequests() {
     console.log(`Przetwarzanie ${pending.length} zapytania/zapytań...`);
 
     for (const entry of pending) {
+      const imageToInsert = [];
+      for(let image of entry.images){
+        const uploadLink = await getUploadLink();
+        console.log('Upload link: ', uploadLink);
+
+
+        let imageUrl = joinUrl(STPC_BASE_URL, '/storage/'+image);
+        console.log('Image URL: ', imageUrl);
+
+        //save image to _temp folder
+        const tempFolder = './_temp';
+        const tempFilePath = path.join(tempFolder, image);
+        //download image to temp folder
+        let imagePath = await downloadImage(imageUrl, tempFilePath);
+        //upload image to upload link
+
+        const file = fs.readFileSync(imagePath);
+        const imageName = image.split('/').pop();
+
+
+        const formData = new FormData();
+        formData.append("parent_dir", uploadLink.parent_path);
+        formData.append("file", new Blob([file.buffer]), imageName);
+        formData.append('relative_path', uploadLink.img_relative_path);
+
+        const uploadResponse = await uploadImage(uploadLink.upload_link, formData);
+        const relativeImageURL = `/workspace/${WORKSPACE_ID}${uploadLink.parent_path}/${uploadLink.img_relative_path}/${encodeURIComponent(uploadResponse[0].name)}`;
+        console.log('Relative image URL: ', relativeImageURL);
+        imageToInsert.push(
+          joinUrl(SEATABLE_BASE_URL, relativeImageURL)
+        );
+
+
+      }
       try {
-        await insertIntoSeaTable(entry);
-        // await markAsImported(entry.id);
+        await insertIntoSeaTable(entry, imageToInsert);
+        
+        //await markAsImported(entry.id);
         console.log(`Zaimportowano i oznaczono zapytanie ID=${entry.id}.`);
       } catch (err) {
         console.error(
